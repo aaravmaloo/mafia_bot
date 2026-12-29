@@ -69,6 +69,9 @@ func ProcessSave(state *GameState, actorKey, targetKey string) error {
 	if actor.Role != models.RoleDoctor {
 		return errors.New("only the doctor can save")
 	}
+	if actorKey == targetKey && state.LastSelfSaved[actorKey] {
+		return errors.New("you can't save yourself two nights in a row")
+	}
 
 	state.DoctorSaves[actorKey] = targetKey
 	actor.NightActionDone = true
@@ -92,6 +95,12 @@ func ProcessInvestigate(state *GameState, actorKey, targetKey string) (*models.P
 	}
 	if actor.Role != models.RolePolice {
 		return nil, "", errors.New("only police can investigate")
+	}
+	if actorKey == targetKey {
+		return nil, "", errors.New("you can't investigate yourself")
+	}
+	if actor.NightActionDone {
+		return nil, "", errors.New("you already investigated someone tonight")
 	}
 
 	state.PoliceChecks[actorKey] = targetKey
@@ -165,6 +174,15 @@ func ProcessNightEnd(state *GameState) NightResolution {
 		}
 	}
 
+	// Update consecutive self-save tracker for all doctors before clearing night state.
+	nextSelfSaved := make(map[string]bool)
+	for doctorKey, savedKey := range state.DoctorSaves {
+		if doctorKey == savedKey {
+			nextSelfSaved[doctorKey] = true
+		}
+	}
+	state.LastSelfSaved = nextSelfSaved
+
 	var eliminated *models.Player
 	if target != nil && !saved {
 		target.Alive = false
@@ -200,9 +218,42 @@ func RegisterNomination(state *GameState, nominatorKey, targetKey string) error 
 	if !nominator.Alive || !target.Alive {
 		return errors.New("only alive players take part in nominations")
 	}
+	if nominatorKey == targetKey {
+		return errors.New("you can't nominate yourself")
+	}
 
+	delete(state.SkipVotes, nominatorKey)
 	state.Nominations[nominatorKey] = targetKey
 	return nil
+}
+
+func RegisterSkipVote(state *GameState, voterKey string) (votes, needed int, reached bool, err error) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+
+	voter := state.Players[voterKey]
+	if voter == nil {
+		return 0, 0, false, errors.New("you aren't part of this game")
+	}
+	if state.Game.Phase != models.PhaseDay {
+		return 0, 0, false, errors.New("skip votes only work during the day")
+	}
+	if !voter.Alive {
+		return 0, 0, false, errors.New("dead players can't vote to skip")
+	}
+
+	delete(state.Nominations, voterKey)
+	state.SkipVotes[voterKey] = true
+
+	alive := 0
+	for _, p := range state.Players {
+		if p.Alive {
+			alive++
+		}
+	}
+	needed = alive/2 + 1
+	votes = len(state.SkipVotes)
+	return votes, needed, votes >= needed, nil
 }
 
 func NominationLeader(state *GameState) *models.Player {
@@ -225,6 +276,9 @@ func CastTrialVote(state *GameState, voterKey string, guilty bool) error {
 	if !voter.Alive {
 		return errors.New("dead players can't vote")
 	}
+	if voterKey == state.TrialTarget {
+		return errors.New("you're on trial — you can't vote on your own verdict")
+	}
 
 	state.TrialVotes[voterKey] = guilty
 	return nil
@@ -234,15 +288,20 @@ func AllTrialVotesReceived(state *GameState) bool {
 	state.mu.RLock()
 	defer state.mu.RUnlock()
 
+	eligible := 0
 	for _, key := range state.joinOrder {
+		if key == state.TrialTarget {
+			continue
+		}
 		player := state.Players[key]
 		if player.Alive {
+			eligible++
 			if _, voted := state.TrialVotes[key]; !voted {
 				return false
 			}
 		}
 	}
-	return true
+	return eligible > 0
 }
 
 func ResolveTrialVote(state *GameState) TrialOutcome {
@@ -251,7 +310,10 @@ func ResolveTrialVote(state *GameState) TrialOutcome {
 
 	target := state.Players[state.TrialTarget]
 	outcome := TrialOutcome{Target: target}
-	for _, guilty := range state.TrialVotes {
+	for voterKey, guilty := range state.TrialVotes {
+		if voterKey == state.TrialTarget {
+			continue
+		}
 		if guilty {
 			outcome.Guilty++
 		} else {
@@ -307,10 +369,10 @@ func InvestigationResult(role models.Role) string {
 func NightSummaryText(resolution NightResolution) string {
 	switch {
 	case resolution.Target == nil:
-		return "☀️ Morning. Nobody was targeted last night."
+		return "☀️ Morning breaks — nobody was attacked last night."
 	case resolution.Saved:
-		return "☀️ Nobody died last night 👀"
+		return "☀️ Morning breaks — nobody died last night 👀"
 	default:
-		return fmt.Sprintf("☀️ %s was killed 💀", resolution.Target.Name)
+		return fmt.Sprintf("☀️ Morning breaks — *%s* was eliminated in the night 💀", resolution.Target.Name)
 	}
 }

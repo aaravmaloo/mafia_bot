@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,25 +24,35 @@ type Registry struct {
 	botSettings map[string]bool
 }
 
+type NominationTally struct {
+	Target *models.Player
+	Count  int
+}
+
 type GameState struct {
-	mu sync.RWMutex
+	mu           sync.RWMutex
+	transitionMu sync.Mutex
 
 	Game      models.Game
+	Round     int
 	Players   map[string]*models.Player
 	joinOrder []string
 	botsOn    bool
 	botSeq    int
 
-	MafiaVotes   map[string]string
-	DoctorSaves  map[string]string
-	PoliceChecks map[string]string
+	MafiaVotes    map[string]string
+	DoctorSaves   map[string]string
+	PoliceChecks  map[string]string
+	LastSelfSaved map[string]bool
 
 	Nominations          map[string]string
+	SkipVotes            map[string]bool
 	NominationWindowOpen bool
 	TrialTarget          string
 	TrialVotes           map[string]bool
 
 	timer         *time.Timer
+	warnTimer     *time.Timer
 	timerToken    uint64
 	phaseDeadline time.Time
 	random        *rand.Rand
@@ -132,13 +143,15 @@ func NewGameState(groupJID, hostJID types.JID) *GameState {
 			HostJID:  hostJID.ToNonAD(),
 			Phase:    models.PhaseLobby,
 		},
-		Players:      make(map[string]*models.Player),
-		MafiaVotes:   make(map[string]string),
-		DoctorSaves:  make(map[string]string),
-		PoliceChecks: make(map[string]string),
-		Nominations:  make(map[string]string),
-		TrialVotes:   make(map[string]bool),
-		random:       rand.New(rand.NewSource(time.Now().UnixNano())),
+		Players:       make(map[string]*models.Player),
+		MafiaVotes:    make(map[string]string),
+		DoctorSaves:   make(map[string]string),
+		PoliceChecks:  make(map[string]string),
+		LastSelfSaved: make(map[string]bool),
+		Nominations:   make(map[string]string),
+		SkipVotes:     make(map[string]bool),
+		TrialVotes:    make(map[string]bool),
+		random:        rand.New(rand.NewSource(time.Now().UnixNano())),
 	}
 }
 
@@ -147,11 +160,27 @@ func NormalizeJID(jid types.JID) string {
 }
 
 func (g *GameState) HostKey() string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
 	return NormalizeJID(g.Game.HostJID)
+}
+
+func (g *GameState) HostPlayer() *models.Player {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.Players[NormalizeJID(g.Game.HostJID)]
 }
 
 func (g *GameState) GroupKey() string {
 	return NormalizeJID(g.Game.GroupJID)
+}
+
+func (g *GameState) LockTransition() {
+	g.transitionMu.Lock()
+}
+
+func (g *GameState) UnlockTransition() {
+	g.transitionMu.Unlock()
 }
 
 func (g *GameState) Phase() models.Phase {
@@ -164,6 +193,12 @@ func (g *GameState) SetPhase(phase models.Phase) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.Game.Phase = phase
+}
+
+func (g *GameState) CurrentRound() int {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.Round
 }
 
 func (g *GameState) GetTrialTarget() string {
@@ -184,19 +219,21 @@ func (g *GameState) BotsEnabled() bool {
 	return g.botsOn
 }
 
-func (g *GameState) AddPlayer(jid types.JID, name string) (*models.Player, error) {
+// AddPlayer seats a human player in the lobby. The boolean reports whether this is a new seat.
+func (g *GameState) AddPlayer(jid types.JID, name string) (*models.Player, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
 	key := NormalizeJID(jid)
 	if existing, ok := g.Players[key]; ok {
 		if strings.TrimSpace(name) != "" {
-			existing.Name = name
+			existing.Name = strings.TrimSpace(name)
 		}
-		return existing, nil
+		return existing, false
 	}
 
 	player := &models.Player{
+		Seat:  len(g.joinOrder) + 1,
 		JID:   jid.ToNonAD(),
 		Name:  fallbackName(name, jid),
 		Alive: true,
@@ -205,7 +242,47 @@ func (g *GameState) AddPlayer(jid types.JID, name string) (*models.Player, error
 	}
 	g.Players[key] = player
 	g.joinOrder = append(g.joinOrder, key)
-	return player, nil
+	return player, true
+}
+
+// RemovePlayer removes a player during the lobby phase, renumbers seats, and transfers host if needed.
+func (g *GameState) RemovePlayer(jid types.JID) (removed *models.Player, newHost *models.Player, empty bool, err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if g.Game.Phase != models.PhaseLobby {
+		return nil, nil, false, errors.New("you can only leave during the lobby phase")
+	}
+
+	key := NormalizeJID(jid)
+	player, ok := g.Players[key]
+	if !ok {
+		return nil, nil, false, errors.New("you aren't in the lobby")
+	}
+
+	delete(g.Players, key)
+	nextOrder := make([]string, 0, len(g.joinOrder)-1)
+	for _, existingKey := range g.joinOrder {
+		if existingKey != key {
+			nextOrder = append(nextOrder, existingKey)
+		}
+	}
+	g.joinOrder = nextOrder
+	g.renumberSeatsLocked()
+
+	hasHuman := false
+	for _, k := range g.joinOrder {
+		if p := g.Players[k]; p != nil && !p.IsBot {
+			hasHuman = true
+			if NormalizeJID(g.Game.HostJID) == key {
+				g.Game.HostJID = p.JID
+				newHost = p
+			}
+			break
+		}
+	}
+
+	return player, newHost, !hasHuman, nil
 }
 
 func (g *GameState) AddBot(name string) *models.Player {
@@ -219,6 +296,7 @@ func (g *GameState) AddBot(name string) *models.Player {
 	}
 	key := NormalizeJID(jid)
 	player := &models.Player{
+		Seat:  len(g.joinOrder) + 1,
 		JID:   jid,
 		Name:  strings.TrimSpace(name),
 		Alive: true,
@@ -232,6 +310,14 @@ func (g *GameState) AddBot(name string) *models.Player {
 	g.Players[key] = player
 	g.joinOrder = append(g.joinOrder, key)
 	return player
+}
+
+func (g *GameState) renumberSeatsLocked() {
+	for i, key := range g.joinOrder {
+		if p := g.Players[key]; p != nil {
+			p.Seat = i + 1
+		}
+	}
 }
 
 func (g *GameState) HasPlayer(jid types.JID) bool {
@@ -360,51 +446,6 @@ func (g *GameState) AlivePlayers() []*models.Player {
 	return alive
 }
 
-func (g *GameState) AlivePlayerKeys() []string {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-
-	keys := make([]string, 0, len(g.joinOrder))
-	for _, key := range g.joinOrder {
-		if g.Players[key].Alive {
-			keys = append(keys, key)
-		}
-	}
-	return keys
-}
-
-func (g *GameState) AlivePlayersByRole(role models.Role) []*models.Player {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-
-	players := make([]*models.Player, 0, len(g.Players))
-	for _, key := range g.joinOrder {
-		player := g.Players[key]
-		if player.Alive && player.Role == role {
-			players = append(players, player)
-		}
-	}
-	return players
-}
-
-func (g *GameState) PlayerKeysByRole(role models.Role, aliveOnly bool) []string {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-
-	keys := make([]string, 0, len(g.Players))
-	for _, key := range g.joinOrder {
-		player := g.Players[key]
-		if player.Role != role {
-			continue
-		}
-		if aliveOnly && !player.Alive {
-			continue
-		}
-		keys = append(keys, key)
-	}
-	return keys
-}
-
 func (g *GameState) AliveCount() int {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
@@ -418,20 +459,61 @@ func (g *GameState) AliveCount() int {
 	return total
 }
 
-func (g *GameState) MarkEliminated(targetKey string) *models.Player {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+// EligibleVoters returns alive players who may cast a verdict vote (accused sits out).
+func (g *GameState) EligibleVoters() []*models.Player {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
 
-	player := g.Players[targetKey]
-	if player == nil {
-		return nil
+	voters := make([]*models.Player, 0, len(g.joinOrder))
+	for _, key := range g.joinOrder {
+		if key == g.TrialTarget {
+			continue
+		}
+		if p := g.Players[key]; p != nil && p.Alive {
+			voters = append(voters, p)
+		}
 	}
-
-	player.Alive = false
-	player.NightActionDone = false
-	return player
+	return voters
 }
 
+// EligibleNightTargets returns valid alive targets for an actor's night ability.
+func (g *GameState) EligibleNightTargets(actor *models.Player) []*models.Player {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+
+	if actor == nil || !actor.Alive {
+		return nil
+	}
+	actorKey := NormalizeJID(actor.JID)
+
+	targets := make([]*models.Player, 0, len(g.joinOrder))
+	for _, key := range g.joinOrder {
+		player := g.Players[key]
+		if player == nil || !player.Alive {
+			continue
+		}
+		switch actor.Role {
+		case models.RoleMafia:
+			if player.Role == models.RoleMafia {
+				continue
+			}
+		case models.RolePolice:
+			if key == actorKey {
+				continue
+			}
+		case models.RoleDoctor:
+			if key == actorKey && g.LastSelfSaved[actorKey] {
+				continue
+			}
+		default:
+			continue
+		}
+		targets = append(targets, player)
+	}
+	return targets
+}
+
+// ResolveTarget resolves a player by @mention, seat number ("1".."N"), phone suffix (>=4 digits), or name.
 func (g *GameState) ResolveTarget(raw string, mentions []types.JID, aliveOnly bool) (*models.Player, error) {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
@@ -444,12 +526,23 @@ func (g *GameState) ResolveTarget(raw string, mentions []types.JID, aliveOnly bo
 		}
 	}
 
-	query := strings.TrimSpace(strings.TrimPrefix(raw, "@"))
+	query := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(raw, "@"), "#"))
 	if query == "" {
 		return nil, errors.New("pick a target")
 	}
 
-	if digits := digitsOnly(query); digits != "" {
+	// Exact seat number takes precedence over phone digits.
+	if seatNum, err := strconv.Atoi(query); err == nil && seatNum >= 1 && seatNum <= len(g.joinOrder) {
+		player := g.Players[g.joinOrder[seatNum-1]]
+		if player != nil {
+			if aliveOnly && !player.Alive {
+				return nil, fmt.Errorf("%s (Seat #%d) is already eliminated", player.Name, player.Seat)
+			}
+			return player, nil
+		}
+	}
+
+	if digits := digitsOnly(query); len(digits) >= 4 {
 		for _, key := range g.joinOrder {
 			player := g.Players[key]
 			if aliveOnly && !player.Alive {
@@ -462,16 +555,27 @@ func (g *GameState) ResolveTarget(raw string, mentions []types.JID, aliveOnly bo
 	}
 
 	lowerQuery := strings.ToLower(query)
-	var matches []*models.Player
+	var exactMatches []*models.Player
+	var partialMatches []*models.Player
 	for _, key := range g.joinOrder {
 		player := g.Players[key]
 		if aliveOnly && !player.Alive {
 			continue
 		}
 		name := strings.ToLower(strings.TrimSpace(player.Name))
-		if name == lowerQuery || strings.Contains(name, lowerQuery) {
-			matches = append(matches, player)
+		if name == lowerQuery {
+			exactMatches = append(exactMatches, player)
+		} else if strings.Contains(name, lowerQuery) {
+			partialMatches = append(partialMatches, player)
 		}
+	}
+
+	if len(exactMatches) == 1 {
+		return exactMatches[0], nil
+	}
+	matches := partialMatches
+	if len(exactMatches) > 1 {
+		matches = exactMatches
 	}
 
 	switch len(matches) {
@@ -480,31 +584,15 @@ func (g *GameState) ResolveTarget(raw string, mentions []types.JID, aliveOnly bo
 	case 1:
 		return matches[0], nil
 	default:
-		return nil, fmt.Errorf("%q matches multiple players", query)
+		return nil, fmt.Errorf("%q matches multiple players — try their seat number", query)
 	}
 }
 
 func (g *GameState) AvailableTargetNames(actor *models.Player) []string {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-
-	names := make([]string, 0, len(g.joinOrder))
-	for _, key := range g.joinOrder {
-		player := g.Players[key]
-		if !player.Alive {
-			continue
-		}
-		switch actor.Role {
-		case models.RoleMafia:
-			if player.Role == models.RoleMafia {
-				continue
-			}
-		case models.RolePolice:
-			if actor.JID.ToNonAD() == player.JID.ToNonAD() {
-				continue
-			}
-		}
-		names = append(names, player.Name)
+	targets := g.EligibleNightTargets(actor)
+	names := make([]string, 0, len(targets))
+	for _, p := range targets {
+		names = append(names, fmt.Sprintf("#%d %s", p.Seat, p.Name))
 	}
 	return names
 }
@@ -543,20 +631,86 @@ func (g *GameState) resetNightActionsLocked() {
 
 func (g *GameState) resetDayStateLocked() {
 	g.Nominations = make(map[string]string)
+	g.SkipVotes = make(map[string]bool)
 	g.NominationWindowOpen = false
 	g.TrialTarget = ""
 	g.TrialVotes = make(map[string]bool)
 }
 
-func (g *GameState) NominationCounts() map[string]int {
+func (g *GameState) NominationTallyList() []NominationTally {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 
 	counts := make(map[string]int)
-	for _, target := range g.Nominations {
-		counts[target]++
+	for _, targetKey := range g.Nominations {
+		counts[targetKey]++
 	}
-	return counts
+
+	list := make([]NominationTally, 0, len(counts))
+	for targetKey, count := range counts {
+		if p := g.Players[targetKey]; p != nil {
+			list = append(list, NominationTally{Target: p, Count: count})
+		}
+	}
+	slices.SortFunc(list, func(a, b NominationTally) int {
+		if a.Count != b.Count {
+			return b.Count - a.Count
+		}
+		return a.Target.Seat - b.Target.Seat
+	})
+	return list
+}
+
+func (g *GameState) AllAliveNominated() bool {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+
+	alive := 0
+	for _, key := range g.joinOrder {
+		if p := g.Players[key]; p != nil && p.Alive {
+			alive++
+			if _, ok := g.Nominations[key]; !ok {
+				return false
+			}
+		}
+	}
+	return alive > 0
+}
+
+func (g *GameState) SkipVoteStatus() (votes, needed int) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+
+	alive := 0
+	for _, p := range g.Players {
+		if p.Alive {
+			alive++
+		}
+	}
+	return len(g.SkipVotes), alive/2 + 1
+}
+
+func (g *GameState) TrialTally() (guilty, notGuilty, eligible, voted int) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+
+	for _, key := range g.joinOrder {
+		if key == g.TrialTarget {
+			continue
+		}
+		if p := g.Players[key]; p != nil && p.Alive {
+			eligible++
+			if v, ok := g.TrialVotes[key]; ok {
+				voted++
+				if v {
+					guilty++
+				} else {
+					notGuilty++
+				}
+			}
+		}
+	}
+	return guilty, notGuilty, eligible, voted
 }
 
 func (g *GameState) BeginNominationWindow() bool {
@@ -568,12 +722,6 @@ func (g *GameState) BeginNominationWindow() bool {
 	}
 	g.NominationWindowOpen = true
 	return true
-}
-
-func (g *GameState) NominationWindowStarted() bool {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	return g.NominationWindowOpen
 }
 
 func (g *GameState) TeamNames(role models.Role) []string {
@@ -589,26 +737,6 @@ func (g *GameState) TeamNames(role models.Role) []string {
 	}
 	slices.Sort(names)
 	return names
-}
-
-func (g *GameState) RevealLines() []string {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-
-	lines := make([]string, 0, len(g.joinOrder))
-	for _, key := range g.joinOrder {
-		player := g.Players[key]
-		status := "alive"
-		if !player.Alive {
-			status = "dead"
-		}
-		botTag := ""
-		if player.IsBot {
-			botTag = " [bot]"
-		}
-		lines = append(lines, fmt.Sprintf("- %s%s - %s (%s)", player.Name, botTag, player.Role, status))
-	}
-	return lines
 }
 
 func (g *GameState) RemoveBotPlayers() int {
@@ -631,6 +759,7 @@ func (g *GameState) RemoveBotPlayers() int {
 		nextOrder = append(nextOrder, key)
 	}
 	g.joinOrder = nextOrder
+	g.renumberSeatsLocked()
 	return removed
 }
 

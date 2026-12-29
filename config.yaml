@@ -1,6 +1,7 @@
 group_jid: ""
 prefix: "!"
 min_players: 5
+interactive_ui: true
 night_duration: 120s
 day_duration: 5m
 nomination_duration: 60s

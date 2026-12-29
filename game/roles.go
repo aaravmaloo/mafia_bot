@@ -2,7 +2,6 @@ package game
 
 import (
 	"fmt"
-	"math"
 	"strings"
 
 	"mafia-bot/models"
@@ -33,6 +32,9 @@ func AssignRoles(state *GameState) error {
 		deck[i], deck[j] = deck[j], deck[i]
 	})
 
+	state.Round = 0
+	state.LastSelfSaved = make(map[string]bool)
+
 	for index, key := range state.joinOrder {
 		player := state.Players[key]
 		player.Role = deck[index]
@@ -46,55 +48,61 @@ func AssignRoles(state *GameState) error {
 func RoleDescription(role models.Role) string {
 	switch role {
 	case models.RoleMafia:
-		return "You work with the mafia. Blend in during the day and coordinate the kill at night."
+		return "Blend in during the day and eliminate a villager each night. You win when Mafia equals or outnumbers Town."
 	case models.RoleDoctor:
-		return "Each night you can protect one player. If the mafia picks them, they survive."
+		return "Protect one player each night from a Mafia attack. You can't save yourself two nights in a row."
 	case models.RolePolice:
-		return "Each night you can investigate one player and learn whether they are Mafia or Innocent."
+		return "Investigate one player each night to learn whether they are Mafia or Innocent."
 	default:
-		return "You have no night action. Watch behavior, push discussion, and vote well."
+		return "No night action — watch reactions, spot lies in the group chat, and vote out the Mafia."
 	}
 }
 
-func RoleRevealMessages(state *GameState) []DirectMessage {
-	state.mu.RLock()
-	defer state.mu.RUnlock()
-
-	messages := make([]DirectMessage, 0, len(state.joinOrder))
-	mafiaNames := make([]string, 0)
-	for _, key := range state.joinOrder {
-		player := state.Players[key]
-		if player.Role == models.RoleMafia {
-			mafiaNames = append(mafiaNames, player.Name)
-		}
+func RoleEmoji(role models.Role) string {
+	switch role {
+	case models.RoleMafia:
+		return "🔪"
+	case models.RoleDoctor:
+		return "💊"
+	case models.RolePolice:
+		return "🔍"
+	default:
+		return "🏡"
 	}
-
-	for _, key := range state.joinOrder {
-		player := state.Players[key]
-		text := fmt.Sprintf("━━━━━━━━━━━━━━━━━━━━\n🎭 ROLE: %s\n%s", player.Role, RoleDescription(player.Role))
-		if player.Role == models.RoleMafia {
-			text = text + "\nYour team: " + mafiaTeamLine(player.Name, mafiaNames)
-		}
-		if targets := availableNamesForRoleLocked(state, key); len(targets) > 0 {
-			text += "\nAvailable names: " + strings.Join(targets, ", ")
-		}
-		text += "\n━━━━━━━━━━━━━━━━━━━━"
-		messages = append(messages, DirectMessage{RecipientKey: key, Text: text})
-	}
-
-	return messages
 }
 
+func AllRoles() []models.Role {
+	return []models.Role{
+		models.RoleMafia,
+		models.RoleDoctor,
+		models.RolePolice,
+		models.RoleVillager,
+	}
+}
+
+// buildRoleDeck returns a balanced role distribution.
+// For 5 players: 1 Mafia, 1 Doctor, 1 Police, 2 Villagers.
 func buildRoleDeck(playerCount int) []models.Role {
-	mafiaCount := max(1, int(math.Ceil(float64(playerCount)/4.0)))
-	deck := make([]models.Role, 0, playerCount)
+	mafiaCount := 1
+	switch {
+	case playerCount >= 10:
+		mafiaCount = max(3, playerCount/4)
+	case playerCount >= 7:
+		mafiaCount = 2
+	default:
+		mafiaCount = 1
+	}
 
+	deck := make([]models.Role, 0, playerCount)
 	for range mafiaCount {
 		deck = append(deck, models.RoleMafia)
 	}
-	deck = append(deck, models.RoleDoctor)
-	deck = append(deck, models.RolePolice)
-
+	if len(deck) < playerCount {
+		deck = append(deck, models.RoleDoctor)
+	}
+	if len(deck) < playerCount {
+		deck = append(deck, models.RolePolice)
+	}
 	for len(deck) < playerCount {
 		deck = append(deck, models.RoleVillager)
 	}
@@ -102,9 +110,9 @@ func buildRoleDeck(playerCount int) []models.Role {
 	return deck[:playerCount]
 }
 
-func mafiaTeamLine(self string, team []string) string {
+func MafiaTeamLine(self string, team []string) string {
 	if len(team) <= 1 {
-		return "just you"
+		return "Just you"
 	}
 
 	others := make([]string, 0, len(team)-1)
@@ -114,37 +122,7 @@ func mafiaTeamLine(self string, team []string) string {
 		}
 	}
 	if len(others) == 0 {
-		return "just you"
+		return "Just you"
 	}
 	return strings.Join(others, ", ")
-}
-
-func availableNamesForRoleLocked(state *GameState, actorKey string) []string {
-	actor := state.Players[actorKey]
-	if actor == nil {
-		return nil
-	}
-
-	names := make([]string, 0, len(state.joinOrder))
-	for _, key := range state.joinOrder {
-		player := state.Players[key]
-		if !player.Alive {
-			continue
-		}
-		switch actor.Role {
-		case models.RoleMafia:
-			if player.Role == models.RoleMafia {
-				continue
-			}
-		case models.RolePolice:
-			if player.JID.ToNonAD() == actor.JID.ToNonAD() {
-				continue
-			}
-		case models.RoleDoctor:
-		default:
-			continue
-		}
-		names = append(names, player.Name)
-	}
-	return names
 }

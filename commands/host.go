@@ -10,8 +10,47 @@ import (
 	"mafia-bot/models"
 )
 
+func (r *Router) routeHelp(ctx context.Context, msg InboundMessage) {
+	card := r.service.buildHelpCard(ctx)
+	if msg.IsGroup {
+		_ = r.service.messenger.SendGroupCard(ctx, msg.ChatJID, card)
+		return
+	}
+	_ = r.service.messenger.SendDMCard(ctx, msg.SenderJID, card)
+}
+
+func (r *Router) routeRoles(ctx context.Context, msg InboundMessage) {
+	title, body, footer, cards := r.service.buildRoleGuideCarousel(ctx)
+	if msg.IsGroup {
+		_ = r.service.messenger.SendGroupCarousel(ctx, msg.ChatJID, title, body, footer, cards)
+		return
+	}
+	_ = r.service.messenger.SendDMCarousel(ctx, msg.SenderJID, title, body, footer, cards)
+}
+
+func (r *Router) routeStatus(ctx context.Context, msg InboundMessage) {
+	var state *game.GameState
+	if msg.IsGroup {
+		state = r.games.Get(msg.ChatJID)
+	} else {
+		state, _ = r.lookupPlayerGame(msg)
+	}
+	if state == nil {
+		r.replyError(ctx, msg, fmt.Sprintf("No active game right now. Run %s in a group to open a lobby.", formatCommand(r.cfg.Prefix, "startgame")))
+		return
+	}
+
+	card := r.service.buildStatusCard(ctx, state)
+	if msg.IsGroup {
+		_ = r.service.messenger.SendGroupCard(ctx, msg.ChatJID, card)
+		return
+	}
+	_ = r.service.messenger.SendDMCard(ctx, msg.SenderJID, card)
+}
+
 func (r *Router) routeStartGame(ctx context.Context, msg InboundMessage) {
 	if !msg.IsGroup {
+		r.replyError(ctx, msg, "Start a Mafia lobby inside a WhatsApp group chat.")
 		return
 	}
 	if state := r.games.Get(msg.ChatJID); state != nil {
@@ -30,7 +69,7 @@ func (r *Router) routeJoin(ctx context.Context, msg InboundMessage) {
 
 	state := r.games.Get(msg.ChatJID)
 	if state == nil {
-		r.replyError(ctx, msg, fmt.Sprintf("No lobby is open. Ask the host to use %s first.", formatCommand(r.cfg.Prefix, "startgame")))
+		r.replyError(ctx, msg, fmt.Sprintf("No lobby is open. Use %s first.", formatCommand(r.cfg.Prefix, "startgame")))
 		return
 	}
 	if state.Phase() != models.PhaseLobby {
@@ -39,6 +78,26 @@ func (r *Router) routeJoin(ctx context.Context, msg InboundMessage) {
 	}
 
 	if err := r.service.JoinLobby(ctx, state, msg); err != nil {
+		r.replyError(ctx, msg, err.Error())
+	}
+}
+
+func (r *Router) routeLeave(ctx context.Context, msg InboundMessage) {
+	if !msg.IsGroup {
+		return
+	}
+
+	state := r.games.Get(msg.ChatJID)
+	if state == nil {
+		r.replyError(ctx, msg, "There's no open lobby to leave.")
+		return
+	}
+	if state.Phase() != models.PhaseLobby {
+		r.replyError(ctx, msg, "You can't leave once the game has started.")
+		return
+	}
+
+	if err := r.service.LeaveLobby(ctx, state, msg); err != nil {
 		r.replyError(ctx, msg, err.Error())
 	}
 }
@@ -57,7 +116,7 @@ func (r *Router) routeBegin(ctx context.Context, msg InboundMessage) {
 		r.replyError(ctx, msg, "This game has already begun.")
 		return
 	}
-	if state.HostKey() != game.NormalizeJID(msg.SenderJID) {
+	if !r.isHost(state, msg) {
 		r.replyError(ctx, msg, fmt.Sprintf("Only the host can use %s.", formatCommand(r.cfg.Prefix, "begin")))
 		return
 	}
@@ -70,14 +129,14 @@ func (r *Router) routeBegin(ctx context.Context, msg InboundMessage) {
 		if len(added) > 0 {
 			names := make([]string, 0, len(added))
 			for _, player := range added {
-				names = append(names, player.Name)
+				names = append(names, fmt.Sprintf("#%d %s", player.Seat, player.Name))
 			}
 			log.Printf("filled bot seats group=%s added=%v", state.Game.GroupJID, names)
-			_ = r.service.messenger.SendGroup(ctx, state.Game.GroupJID, fmt.Sprintf("Filled %d empty seats with bots: %s", len(added), strings.Join(names, ", ")))
+			_ = r.service.messenger.SendGroup(ctx, state.Game.GroupJID, fmt.Sprintf("🤖 Filled %d empty seats with bots: %s", len(added), strings.Join(names, ", ")))
 		}
 	}
 	if state.PlayerCount() < r.cfg.MinPlayers {
-		r.replyError(ctx, msg, fmt.Sprintf("Need at least %d players before the game can begin.", r.cfg.MinPlayers))
+		r.replyError(ctx, msg, fmt.Sprintf("Need at least %d players to begin (currently %d). Tap Join or run %s.", r.cfg.MinPlayers, state.PlayerCount(), formatCommand(r.cfg.Prefix, "bots enable")))
 		return
 	}
 
@@ -96,7 +155,7 @@ func (r *Router) routeEndGame(ctx context.Context, msg InboundMessage) {
 		r.replyError(ctx, msg, "There's no active game to end.")
 		return
 	}
-	if state.HostKey() != game.NormalizeJID(msg.SenderJID) {
+	if !r.isHost(state, msg) {
 		r.replyError(ctx, msg, fmt.Sprintf("Only the host can use %s.", formatCommand(r.cfg.Prefix, "endgame")))
 		return
 	}
@@ -111,84 +170,94 @@ func (s *Service) StartLobby(ctx context.Context, msg InboundMessage) error {
 	if err != nil {
 		return err
 	}
-	log.Printf("lobby opened group=%s host=%s", state.Game.GroupJID, msg.SenderJID)
+	host, _ := state.AddPlayer(msg.SenderJID, msg.PushName)
+	log.Printf("lobby opened group=%s host=%s(%s)", state.Game.GroupJID, host.Name, msg.SenderJID)
 
-	announcement := strings.Join([]string{
-		"━━━━━━━━━━━━━━━━━━━━",
-		"🎭 MAFIA LOBBY",
-		fmt.Sprintf("Host: %s", nameForDisplay(msg.PushName, msg.SenderJID.User)),
-		fmt.Sprintf("Minimum players: %d", s.cfg.MinPlayers),
-		fmt.Sprintf("Join: %s", formatCommand(s.cfg.Prefix, "join")),
-		fmt.Sprintf("Bot seats: %s / %s", formatCommand(s.cfg.Prefix, "bots enable"), formatCommand(s.cfg.Prefix, "bots disable")),
-		fmt.Sprintf("Start: %s", formatCommand(s.cfg.Prefix, "begin")),
-		"━━━━━━━━━━━━━━━━━━━━",
-	}, "\n")
-
-	return s.applyBundle(ctx, state, game.PhaseBundle{
-		Phase:     models.PhaseLobby,
-		GroupText: announcement,
-	})
+	card := s.buildLobbyCard(ctx, state, fmt.Sprintf("🎭 *%s* opened a Mafia lobby and took Seat #1.", host.Name))
+	return s.messenger.SendGroupCard(ctx, state.Game.GroupJID, card)
 }
 
 func (s *Service) JoinLobby(ctx context.Context, state *game.GameState, msg InboundMessage) error {
-	player, err := state.AddPlayer(msg.SenderJID, msg.PushName)
+	player, newlyJoined := state.AddPlayer(msg.SenderJID, msg.PushName)
+	if !newlyJoined {
+		return s.messenger.SendGroup(ctx, state.Game.GroupJID, fmt.Sprintf("You're already seated at #%d (%s).", player.Seat, player.Name))
+	}
+	log.Printf("player joined group=%s player=%s seat=%d total=%d", state.Game.GroupJID, player.Name, player.Seat, state.PlayerCount())
+
+	headline := fmt.Sprintf("✅ *%s* joined Seat #%d.", player.Name, player.Seat)
+	if state.PlayerCount() >= s.cfg.MinPlayers {
+		headline += " Ready to begin!"
+	}
+	return s.messenger.SendGroupCard(ctx, state.Game.GroupJID, s.buildLobbyCard(ctx, state, headline))
+}
+
+func (s *Service) LeaveLobby(ctx context.Context, state *game.GameState, msg InboundMessage) error {
+	removed, newHost, empty, err := state.RemovePlayer(msg.SenderJID)
 	if err != nil {
 		return err
 	}
-	log.Printf("player joined group=%s player=%s total=%d", state.Game.GroupJID, player.Name, state.PlayerCount())
+	log.Printf("player left group=%s player=%s empty=%t", state.Game.GroupJID, removed.Name, empty)
 
-	return s.messenger.SendGroup(ctx, state.Game.GroupJID, fmt.Sprintf("✅ %s joined the lobby.\nSeats filled: %d", player.Name, state.PlayerCount()))
+	if empty {
+		game.CancelTimer(state)
+		s.games.Delete(state.Game.GroupJID)
+		return s.messenger.SendGroup(ctx, state.Game.GroupJID, fmt.Sprintf("🚪 %s left. Lobby closed since no human players remain.", removed.Name))
+	}
+
+	headline := fmt.Sprintf("🚪 *%s* left the lobby.", removed.Name)
+	if newHost != nil {
+		headline += fmt.Sprintf(" 👑 *%s* is now the Host.", newHost.Name)
+	}
+	return s.messenger.SendGroupCard(ctx, state.Game.GroupJID, s.buildLobbyCard(ctx, state, headline))
 }
 
 func (s *Service) BeginGame(ctx context.Context, state *game.GameState) error {
+	state.LockTransition()
+	defer state.UnlockTransition()
+
+	if state.Phase() != models.PhaseLobby {
+		return nil
+	}
 	if err := game.AssignRoles(state); err != nil {
 		return err
 	}
 	log.Printf("game beginning group=%s players=%d", state.Game.GroupJID, state.PlayerCount())
 	for _, player := range state.JoinedPlayers() {
-		log.Printf("role assigned group=%s player=%s role=%s", state.Game.GroupJID, player.Name, player.Role)
+		log.Printf("role assigned group=%s seat=%d player=%s role=%s", state.Game.GroupJID, player.Seat, player.Name, player.Role)
 	}
 
-	for _, dm := range game.RoleRevealMessages(state) {
-		player := state.GetPlayerByKey(dm.RecipientKey)
-		if player == nil || player.IsBot {
+	for _, player := range state.JoinedPlayers() {
+		if player.IsBot {
 			continue
 		}
-		if err := s.messenger.SendDM(ctx, player.JID, dm.Text); err != nil {
-			return err
+		card := s.buildRoleRevealCard(ctx, state, player)
+		if err := s.messenger.SendDMCard(ctx, player.JID, card); err != nil {
+			log.Printf("role reveal dm failed player=%s err=%v", player.Name, err)
 		}
 	}
 
-	if err := s.messenger.SendGroup(ctx, state.Game.GroupJID, "━━━━━━━━━━━━━━━━━━━━\n🎲 Roles are out. Check your DMs.\n━━━━━━━━━━━━━━━━━━━━"); err != nil {
-		return err
-	}
-
-	return s.applyBundle(ctx, state, game.StartNight(state, s.cfg.NightDuration, s.cfg.Prefix))
+	return s.startNightLocked(ctx, state)
 }
 
 func (s *Service) ForceEndGame(ctx context.Context, state *game.GameState, reason string) error {
+	state.LockTransition()
+	defer state.UnlockTransition()
+
 	game.CancelTimer(state)
+	wasLobby := state.Phase() == models.PhaseLobby
+	game.EnterEnded(state)
 	log.Printf("game force ended group=%s reason=%q", state.Game.GroupJID, reason)
-	if strings.TrimSpace(reason) != "" {
-		if err := s.messenger.SendGroup(ctx, state.Game.GroupJID, reason); err != nil {
-			return err
-		}
+
+	if wasLobby {
+		s.games.Delete(state.Game.GroupJID)
+		return s.messenger.SendGroup(ctx, state.Game.GroupJID, "🛑 "+reason)
 	}
-	bundle := game.EndGame(state, "Host ended the game.")
-	if err := s.applyBundle(ctx, state, bundle); err != nil {
-		return err
+
+	summaryCard, revealCards := s.buildGameOverCards(ctx, state, game.WinnerNone, reason)
+	_ = s.messenger.SendGroupCard(ctx, state.Game.GroupJID, summaryCard)
+	if len(revealCards) >= 2 {
+		_ = s.messenger.SendGroupCarousel(ctx, state.Game.GroupJID, "Final Role Reveal", "Swipe to see everyone's role.", "Mafia for WhatsApp", revealCards)
 	}
 	s.games.Delete(state.Game.GroupJID)
 	return nil
-}
-
-func nameForDisplay(name, fallback string) string {
-	name = strings.TrimSpace(name)
-	if name != "" {
-		return name
-	}
-	if strings.TrimSpace(fallback) != "" {
-		return fallback
-	}
-	return "Unknown"
 }

@@ -16,6 +16,7 @@ type AppConfig struct {
 	GroupJID           string        `yaml:"group_jid"`
 	Prefix             string        `yaml:"prefix"`
 	MinPlayers         int           `yaml:"min_players"`
+	InteractiveUI      bool          `yaml:"interactive_ui"`
 	NightDuration      time.Duration `yaml:"night_duration"`
 	DayDuration        time.Duration `yaml:"day_duration"`
 	NominationDuration time.Duration `yaml:"nomination_duration"`
@@ -32,6 +33,7 @@ func Load(path string) (AppConfig, error) {
 	cfg := AppConfig{
 		Prefix:             "!",
 		MinPlayers:         5,
+		InteractiveUI:      true,
 		NightDuration:      120 * time.Second,
 		DayDuration:        5 * time.Minute,
 		NominationDuration: 60 * time.Second,
@@ -56,6 +58,7 @@ func Load(path string) (AppConfig, error) {
 	overrideString(&cfg.DatabaseDSN, "BOT_DB_DSN")
 	overrideString(&cfg.LogLevel, "BOT_LOG_LEVEL")
 	overrideInt(&cfg.MinPlayers, "BOT_MIN_PLAYERS")
+	overrideBool(&cfg.InteractiveUI, "BOT_INTERACTIVE_UI")
 	overrideDuration(&cfg.NightDuration, "BOT_NIGHT_DURATION")
 	overrideDuration(&cfg.DayDuration, "BOT_DAY_DURATION")
 	overrideDuration(&cfg.NominationDuration, "BOT_NOMINATION_DURATION")
@@ -100,6 +103,18 @@ func overrideInt(target *int, key string) {
 	}
 
 	parsed, err := strconv.Atoi(value)
+	if err == nil {
+		*target = parsed
+	}
+}
+
+func overrideBool(target *bool, key string) {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return
+	}
+
+	parsed, err := strconv.ParseBool(value)
 	if err == nil {
 		*target = parsed
 	}

@@ -35,7 +35,7 @@ func main() {
 	}()
 
 	client := bot.NewClient(deviceStore, cfg.LogLevel)
-	sender := bot.NewSender(client.WA)
+	sender := bot.NewSender(client.WA, cfg.InteractiveUI)
 	games := game.NewRegistry()
 	router := commands.NewRouter(cfg, groupJID, games, sender)
 	handler := bot.NewHandler(client, sender, router, games, groupJID, cfg.Prefix)
@@ -45,6 +45,7 @@ func main() {
 	if err = client.Connect(ctx); err != nil {
 		log.Fatalf("connect bot: %v", err)
 	}
+	log.Printf("mafia-bot ready (prefix=%q min_players=%d interactive_ui=%t)", cfg.Prefix, cfg.MinPlayers, cfg.InteractiveUI)
 
 	waitForShutdown()
 	client.Disconnect()

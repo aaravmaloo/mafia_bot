@@ -1,8 +1,6 @@
 package game
 
 import (
-	"strings"
-
 	"mafia-bot/models"
 )
 
@@ -46,6 +44,6 @@ func WinnerLabel(winner string) string {
 	case WinnerVillage:
 		return "Village"
 	default:
-		return strings.Title(winner)
+		return winner
 	}
 }

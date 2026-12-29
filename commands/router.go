@@ -7,14 +7,20 @@ import (
 	"mafia-bot/config"
 	"mafia-bot/game"
 	"mafia-bot/models"
+	"mafia-bot/ui"
 
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 )
 
 type Messenger interface {
 	SendGroup(ctx context.Context, groupJID types.JID, text string) error
 	SendDM(ctx context.Context, userJID types.JID, text string) error
-	SendButtons(ctx context.Context, chatJID types.JID, text string, buttons []string) error
+	SendGroupCard(ctx context.Context, groupJID types.JID, card ui.Card) error
+	SendDMCard(ctx context.Context, userJID types.JID, card ui.Card) error
+	SendGroupCarousel(ctx context.Context, groupJID types.JID, title, body, footer string, cards []ui.Card) error
+	SendDMCarousel(ctx context.Context, userJID types.JID, title, body, footer string, cards []ui.Card) error
+	UploadPNG(ctx context.Context, cacheKey string, data []byte) (*waE2E.ImageMessage, error)
 	DeleteMsg(ctx context.Context, chatJID, senderJID types.JID, messageID types.MessageID) error
 }
 
@@ -78,12 +84,20 @@ func (r *Router) HandleMessage(ctx context.Context, msg InboundMessage) {
 	}
 
 	switch cmd.name {
+	case "help", "rules":
+		r.routeHelp(ctx, msg)
+	case "roles":
+		r.routeRoles(ctx, msg)
+	case "status", "players":
+		r.routeStatus(ctx, msg)
 	case "bots":
 		r.routeBots(ctx, msg, cmd.args)
-	case "startgame":
+	case "startgame", "start", "mafia":
 		r.routeStartGame(ctx, msg)
 	case "join":
 		r.routeJoin(ctx, msg)
+	case "leave":
+		r.routeLeave(ctx, msg)
 	case "begin":
 		r.routeBegin(ctx, msg)
 	case "endgame":
@@ -105,6 +119,10 @@ func (r *Router) HandleMessage(ctx context.Context, msg InboundMessage) {
 		r.routeInvestigate(ctx, msg, cmd.args)
 	case "nominate":
 		r.routeNominate(ctx, msg, cmd.args)
+	case "skip":
+		r.routeSkip(ctx, msg)
+	case "done":
+		r.routeDoneDefending(ctx, msg)
 	case "guilty":
 		r.routeVerdict(ctx, msg, true)
 	case "notguilty":
@@ -149,11 +167,34 @@ func (r *Router) replyError(ctx context.Context, msg InboundMessage, text string
 }
 
 func (r *Router) lookupPlayerGame(msg InboundMessage) (*game.GameState, *models.Player) {
-	state := r.games.FindByAnyPlayer(append([]types.JID{msg.SenderJID}, msg.SenderAlternates...)...)
+	aliases := senderAliases(msg)
+	var state *game.GameState
+	if msg.IsGroup {
+		state = r.games.Get(msg.ChatJID)
+	} else {
+		state = r.games.FindByAnyPlayer(aliases...)
+	}
 	if state == nil {
 		return nil, nil
 	}
-	return state, state.GetPlayerAny(append([]types.JID{msg.SenderJID}, msg.SenderAlternates...)...)
+	return state, state.GetPlayerAny(aliases...)
+}
+
+func (r *Router) isHost(state *game.GameState, msg InboundMessage) bool {
+	hostKey := state.HostKey()
+	for _, jid := range senderAliases(msg) {
+		if game.NormalizeJID(jid) == hostKey {
+			return true
+		}
+	}
+	return false
+}
+
+func senderAliases(msg InboundMessage) []types.JID {
+	aliases := make([]types.JID, 0, 1+len(msg.SenderAlternates))
+	aliases = append(aliases, msg.SenderJID)
+	aliases = append(aliases, msg.SenderAlternates...)
+	return aliases
 }
 
 func formatCommand(prefix, name string) string {
